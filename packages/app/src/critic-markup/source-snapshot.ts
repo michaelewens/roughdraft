@@ -392,9 +392,26 @@ export function serializeWithSourceSnapshot(options: {
   let previousSlotAfter = 0;
   let wroteAnything = false;
 
-  const writeSeparatorBefore = (slotBefore: number, nextType: string) => {
+  let previousWasSourceBlock = false;
+
+  const writeSeparatorBefore = (
+    slotBefore: number,
+    nextType: string,
+    nextIsSourceBlock = false,
+  ) => {
     if (!wroteAnything) {
       if (slotBefore > 0) output += droppedContent(1, slotBefore);
+      return;
+    }
+
+    // Two untouched blocks that were neighbours in the source keep the
+    // source's own text between them, whatever it is.
+    if (
+      previousWasSourceBlock &&
+      nextIsSourceBlock &&
+      slotBefore === previousSlotAfter
+    ) {
+      output += slotText(slotBefore);
       return;
     }
 
@@ -410,10 +427,11 @@ export function serializeWithSourceSnapshot(options: {
     if (piece.kind === "block") {
       const block = snapshot.blocks[piece.block];
       if (!block) continue;
-      writeSeparatorBefore(piece.block, block.firstType);
+      writeSeparatorBefore(piece.block, block.firstType, true);
       output += block.source;
       previousType = block.lastType;
       previousSlotAfter = piece.block + 1;
+      previousWasSourceBlock = true;
       wroteAnything = true;
       continue;
     }
@@ -443,6 +461,7 @@ export function serializeWithSourceSnapshot(options: {
       }
       output += entry.markdown;
       previousType = type;
+      previousWasSourceBlock = false;
       wroteAnything = true;
     });
     previousSlotAfter = piece.slotAfter;

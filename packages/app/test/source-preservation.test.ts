@@ -51,6 +51,16 @@ describe("saving with the source snapshot", () => {
     expect(save(state, state.doc.content ?? [])).toBe(source);
   });
 
+  it("keeps a list that directly follows a paragraph attached when another block is edited", () => {
+    const source = "Setup:\n1. one\n2. two\n\nTail.\n";
+    const state = load(source);
+    const nodes = structuredClone(state.doc.content ?? []);
+    const last = nodes.length - 1;
+    nodes[last] = withText(nodes[last] as JSONContent, "Tail edited.");
+
+    expect(save(state, nodes)).toBe("Setup:\n1. one\n2. two\n\nTail edited.\n");
+  });
+
   it("edits the right block when a setext heading and a link definition shift block counts", () => {
     const source = [
       "Title",
