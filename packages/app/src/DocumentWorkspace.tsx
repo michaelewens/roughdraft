@@ -419,7 +419,7 @@ export function DocumentWorkspace({
   backend,
 }: DocumentWorkspaceProps) {
   const [documentInteractionMode, setDocumentInteractionMode] =
-    useState<DocumentInteractionMode>("suggesting");
+    useState<DocumentInteractionMode>("editing");
   const [saveState, setSaveState] = useState<DocumentSaveState>("saved");
   const [reviewHandoffState, setReviewHandoffState] =
     useState<ReviewHandoffState>("idle");
@@ -901,7 +901,12 @@ export function DocumentWorkspace({
                               size="lg"
                               variant="outline"
                               className="mt-4 w-full rounded-[7px] text-sm font-semibold"
-                              onClick={() => window.close()}
+                              onClick={() => {
+                                // Blank this tab instead of window.close():
+                                // inside an embedded terminal browser,
+                                // close() takes down the whole split.
+                                window.location.replace("about:blank");
+                              }}
                             >
                               Close window
                             </Button>
