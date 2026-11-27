@@ -330,6 +330,53 @@ describe("saving with the source snapshot", () => {
       expect(save(state, nodes)).toBe("1) one\n2) deux\n");
     });
 
+    const reloadTypes = (markdown: string) =>
+      (criticMarkdownToEditorState(markdown).doc.content ?? []).map((node) =>
+        node.type === "bulletList" || node.type === "orderedList"
+          ? `${node.type}:${node.content?.length}`
+          : node.type,
+      );
+
+    it("keeps the items of an indented list as siblings when one is edited", () => {
+      const state = load("  - a\n  - b\n  - c\n");
+      const nodes = structuredClone(state.doc.content ?? []);
+      nodes[0] = editFirstText(nodes[0] as JSONContent, '"c"', '"C"');
+
+      expect(reloadTypes(save(state, nodes))).toEqual(["bulletList:3"]);
+    });
+
+    it("writes a changed start number and keeps a start of zero", () => {
+      const restart = load("3. a\n4. b\n");
+      const restartNodes = structuredClone(restart.doc.content ?? []);
+      (restartNodes[0] as JSONContent).attrs = {
+        ...(restartNodes[0] as JSONContent).attrs,
+        start: 8,
+      };
+      expect(save(restart, restartNodes)).toMatch(/^8\. a\n9\. b\n$/);
+
+      const zero = load("0. a\n1. b\n");
+      const zeroNodes = structuredClone(zero.doc.content ?? []);
+      zeroNodes[0] = editFirstText(zeroNodes[0] as JSONContent, '"a"', '"A"');
+      expect(save(zero, zeroNodes)).toBe("0. A\n1. b\n");
+    });
+
+    it("keeps one list when an item is emptied or added to a one-item list", () => {
+      const stars = load("* a\n* b\n* c\n");
+      const starNodes = structuredClone(stars.doc.content ?? []);
+      const middle = (starNodes[0] as JSONContent).content?.[1];
+      if (middle) middle.content = [{ type: "paragraph" }];
+      expect(reloadTypes(save(stars, starNodes))).toEqual(["bulletList:3"]);
+
+      const single = load("- only\n\nNext.\n");
+      const singleNodes = structuredClone(single.doc.content ?? []);
+      const list = singleNodes[0] as JSONContent;
+      list.content = [
+        ...(list.content ?? []),
+        editFirstText(list.content?.[0] as JSONContent, '"only"', '"second"'),
+      ];
+      expect(save(single, singleNodes)).toBe("- only\n- second\n\nNext.\n");
+    });
+
     it("keeps the blank lines of a loose list around an edited item", () => {
       const state = load("- one\n\n- two\n\n- three\n");
       const nodes = structuredClone(state.doc.content ?? []);
@@ -353,5 +400,40 @@ describe("saving with the source snapshot", () => {
       JSON.stringify(underscoreNodes[0]).replace('" c."', '" c!"'),
     ) as JSONContent;
     expect(save(underscores, underscoreNodes)).toBe("A _b_ c!\n\nTail _t_.\n");
+  });
+
+  it("keeps emphasis valid when its text holds the document's marker", () => {
+    const state = load("*one* *two*\n\n_a*b_\n");
+    const nodes = structuredClone(state.doc.content ?? []);
+    nodes[1] = JSON.parse(
+      JSON.stringify(nodes[1]).replace('"a*b"', '"a*bc"'),
+    ) as JSONContent;
+
+    const reloaded = criticMarkdownToEditorState(save(state, nodes));
+    expect(reloaded.doc.content?.[1]?.content).toEqual([
+      { type: "text", marks: [{ type: "italic" }], text: "a*bc" },
+    ]);
+  });
+
+  it("ignores code and link targets when choosing the emphasis marker", () => {
+    const source = [
+      "Some *italic* text and [docs](https://x.test/_a_/_b_).",
+      "",
+      "```js",
+      "_c_ _d_ _e_",
+      "````",
+      "",
+      "Code `` ` `` and `_f_`.",
+      "",
+    ].join("\n");
+    const state = load(source);
+    const nodes = structuredClone(state.doc.content ?? []);
+    nodes[0] = JSON.parse(
+      JSON.stringify(nodes[0]).replace('" text and "', '" words and "'),
+    ) as JSONContent;
+
+    expect(save(state, nodes).split("\n")[0]).toBe(
+      "Some *italic* words and [docs](https://x.test/_a_/_b_).",
+    );
   });
 });

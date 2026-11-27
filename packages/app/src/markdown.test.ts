@@ -180,6 +180,12 @@ describe("normalizeBlockSpacing", () => {
     expect(toMarkdown(toHtml(numbers))).toBe(numbers);
   });
 
+  it("keeps a blank line inside fenced code in a list item", () => {
+    const markdown = "- a\n\n  ```\n  x\n\n  - y\n  ```\n";
+
+    expect(toMarkdown(toHtml(markdown))).toContain("  x\n\n  - y\n");
+  });
+
   it("preserves paragraph separation", () => {
     const spaced = "First paragraph.\n\nSecond paragraph.\n";
 
