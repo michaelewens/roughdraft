@@ -4,17 +4,19 @@ import { TextSelection } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-
+import { buildLocationForLinkedMarkdownDocument } from "./app-navigation";
 import { CommentEditorList } from "./CommentEditorList";
 import {
   type CriticChangeAttrs,
   type CriticComment,
+  type CriticSourceSnapshot,
   createCriticChange,
   createCriticComment,
   criticMarkdownHasReviewRail,
   criticMarkdownToEditorState,
   editorStateToCriticMarkdown,
   getCommentDescendantIds,
+  rebaseCriticSourceSnapshot,
 } from "./critic-markup";
 import {
   type CriticChangeRailItem,
@@ -30,7 +32,6 @@ import {
 } from "./editor-extensions";
 import { cn } from "./lib/utils";
 import { MarkdownCodeEditor } from "./MarkdownCodeEditor";
-import { buildLocationForLinkedMarkdownDocument } from "./app-navigation";
 import { toHtml } from "./markdown";
 import type { Page, StorageBackend } from "./storage";
 import { useCommentAnchorLayout } from "./useCommentAnchorLayout";
@@ -653,6 +654,9 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   );
   const frontmatterRef = useRef<string | null>(parsedContent.frontmatter);
   const endmatterRef = useRef<string | null>(parsedContent.endmatter);
+  // Block layout of the loaded source, so a save writes every block the
+  // reader did not touch back exactly as it was on disk.
+  const sourceSnapshotRef = useRef<CriticSourceSnapshot | null>(null);
 
   useEffect(() => {
     commentsRef.current = comments;
@@ -681,6 +685,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           {
             frontmatter: frontmatterRef.current,
             endmatter: endmatterRef.current,
+            source: sourceSnapshotRef.current,
           },
         ),
       );
@@ -1301,6 +1306,11 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     if (JSON.stringify(editor.getJSON()) !== JSON.stringify(nextDoc)) {
       editor.commands.setContent(nextDoc, { emitUpdate: false });
     }
+    sourceSnapshotRef.current = rebaseCriticSourceSnapshot(
+      parsedContent.source,
+      editor.getJSON(),
+      parsedContent.comments,
+    );
 
     refreshCriticChanges();
   }, [editor, parsedContent, refreshCriticChanges]);

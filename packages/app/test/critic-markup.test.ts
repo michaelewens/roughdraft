@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
 import { Editor } from "@tiptap/core";
+import { describe, expect, it } from "vitest";
 import {
   createCriticChange,
   createNextChangeId,
@@ -41,9 +41,30 @@ describe("CriticMarkup comments", () => {
       "",
     ].join("\n");
 
-    const { doc, comments } = criticMarkdownToEditorState(input);
+    const { doc, comments, source } = criticMarkdownToEditorState(input);
 
-    expect(editorStateToCriticMarkdown(doc, comments)).toBe(input);
+    expect(editorStateToCriticMarkdown(doc, comments, { source })).toBe(input);
+  });
+
+  it("keeps compact headings compact when saving with the source snapshot", () => {
+    const compact = [
+      "# OpenAI Chat API Compatibility Plan",
+      "## Goal",
+      "Build a Python/Flask service that exposes endpoints.",
+      "## Source References",
+      "- Codex app-server documentation",
+      "- OpenAI Chat Completions overview",
+      "## Key Capabilities",
+      "1. First capability",
+      "2. Second capability",
+      "",
+    ].join("\n");
+    const { doc, comments, source } = criticMarkdownToEditorState(compact);
+
+    expect(source).not.toBeNull();
+    expect(editorStateToCriticMarkdown(doc, comments, { source })).toBe(
+      compact,
+    );
   });
 
   it("detects review rail content without counting fenced examples", () => {
@@ -759,11 +780,13 @@ const command = "{==roughdraft open==}{>>test<<}{id="c1" by="user" at="2026-04-2
     "mixed-roundtrip.md",
   ])("round-trips markdown fixture %s", (fixtureName) => {
     const input = readMarkdownFixture(fixtureName);
-    const { doc, comments, frontmatter } = criticMarkdownToEditorState(input);
+    const { doc, comments, frontmatter, source } =
+      criticMarkdownToEditorState(input);
 
-    expect(editorStateToCriticMarkdown(doc, comments, { frontmatter })).toBe(
-      input,
-    );
+    expect(source).not.toBeNull();
+    expect(
+      editorStateToCriticMarkdown(doc, comments, { frontmatter, source }),
+    ).toBe(input);
   });
 
   it("keeps unanchored CriticMarkup examples literal in code spans and fenced code", () => {

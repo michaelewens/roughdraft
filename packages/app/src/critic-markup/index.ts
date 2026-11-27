@@ -10,20 +10,26 @@ import {
 import type TurndownService from "turndown";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
-  createEditorExtensions,
   type CriticChangeAttrs,
   type CriticChangeKind,
+  createEditorExtensions,
 } from "../editor-extensions";
 import {
+  appendYamlEndmatter,
   createMarkedRenderer,
   createTurndownService,
+  decodeRawMarkdownPlaceholders,
+  type MarkdownOptions,
   normalizeBlockSpacing,
-  appendYamlEndmatter,
   prependYamlFrontmatter,
   protectRichTextRoundTripMarkdown,
   splitYamlDocumentMetadata,
-  type MarkdownOptions,
 } from "../markdown";
+import {
+  buildSourceSnapshot,
+  type MarkdownSourceSnapshot,
+  serializeWithSourceSnapshot,
+} from "./source-snapshot";
 
 export interface CriticComment {
   id: string;
@@ -1055,7 +1061,97 @@ function addCriticCommentRule(
   });
 }
 
-function addCriticCodeBlockRule(service: TurndownService) {
+/**
+ * Serialize the contents of a <code> element that carries review marks.
+ * Text is taken literally (it is code), so line breaks and spacing survive;
+ * only comment and suggestion spans become CriticMarkup (issue #125).
+ */
+function serializeCriticCodeContent(
+  service: TurndownService,
+  element: Element,
+  comments: Map<string, CriticComment>,
+  useEndmatter: boolean,
+): string {
+  let result = "";
+
+  for (const child of Array.from(element.childNodes)) {
+    if (child.nodeType === 3) {
+      result += child.textContent ?? "";
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+
+    const childElement = child as HTMLElement;
+    if (childElement.nodeName === "BR") {
+      result += "\n";
+      continue;
+    }
+
+    const commentIdsText = childElement.getAttribute("data-comment-ids");
+    if (commentIdsText) {
+      let commentIds: string[] = [];
+      try {
+        commentIds = JSON.parse(commentIdsText) as string[];
+      } catch {
+        commentIds = [];
+      }
+      const changeElement = childElement.querySelector(
+        "span[data-critic-change-kind]",
+      );
+      if (changeElement instanceof HTMLElement) {
+        result += serializeCriticChangeElement(
+          service,
+          changeElement,
+          changeElement.textContent ?? "",
+          comments,
+          commentIds,
+          useEndmatter,
+        );
+        continue;
+      }
+      const text = serializeCriticCodeContent(
+        service,
+        childElement,
+        comments,
+        useEndmatter,
+      );
+      const commentBlocks = serializeCommentBlocks(
+        commentIds,
+        comments,
+        useEndmatter,
+      );
+      result += commentBlocks ? `{==${text}==}${commentBlocks}` : text;
+      continue;
+    }
+
+    if (childElement.hasAttribute("data-critic-change-kind")) {
+      result += serializeCriticChangeElement(
+        service,
+        childElement,
+        childElement.textContent ?? "",
+        comments,
+        [],
+        useEndmatter,
+      );
+      continue;
+    }
+
+    result += serializeCriticCodeContent(
+      service,
+      childElement,
+      comments,
+      useEndmatter,
+    );
+  }
+
+  return result;
+}
+
+function addCriticCodeBlockRule(
+  service: TurndownService,
+  comments: Map<string, CriticComment>,
+  useEndmatter = false,
+) {
   service.addRule("criticCodeBlock", {
     filter: (node) => {
       if (node.nodeName !== "PRE") return false;
@@ -1079,9 +1175,19 @@ function addCriticCodeBlockRule(service: TurndownService) {
         [...codeElement.classList]
           .find((className) => className.startsWith("language-"))
           ?.slice("language-".length) ?? "";
-      const content = service.turndown(codeElement.innerHTML).trimEnd();
+      const content = serializeCriticCodeContent(
+        service,
+        codeElement,
+        comments,
+        useEndmatter,
+      ).replace(/\n$/, "");
+      const longestRun = Math.max(
+        0,
+        ...(content.match(/`+/g) ?? []).map((run) => run.length),
+      );
+      const fence = "`".repeat(Math.max(3, longestRun + 1));
 
-      return `\n\n\`\`\`${language}\n${content}\n\`\`\`\n\n`;
+      return `\n\n${fence}${language}\n${content}\n${fence}\n\n`;
     },
   });
 }
@@ -1424,6 +1530,149 @@ export function criticMarkdownToRenderedHtml(
   return { html, comments, changes, frontmatter, endmatter };
 }
 
+/**
+ * What a save needs to write untouched blocks back exactly as they were
+ * loaded: the block layout of the source plus the comments as they were at
+ * load time (a block whose comment text changed must be re-serialized).
+ */
+export interface CriticSourceSnapshot {
+  snapshot: MarkdownSourceSnapshot;
+  comments: Map<string, CriticComment>;
+}
+
+function collectNodeCommentIds(node: JSONContent): string[] {
+  const ids = new Set<string>();
+  const visit = (current: JSONContent) => {
+    for (const mark of current.marks ?? []) {
+      if (mark.type === "commentRef" && Array.isArray(mark.attrs?.commentIds)) {
+        for (const id of mark.attrs.commentIds as unknown[]) {
+          if (typeof id === "string") ids.add(id);
+        }
+      }
+    }
+    for (const child of current.content ?? []) visit(child);
+  };
+  visit(node);
+  return [...ids];
+}
+
+/**
+ * Identity of a top-level node for change detection: its JSON plus every
+ * comment anchored in it and those comments' replies, because editing a
+ * comment changes the markdown without changing the editor document.
+ */
+function criticNodeKey(
+  node: JSONContent,
+  comments: ReadonlyMap<string, CriticComment>,
+): string {
+  const ids = new Set(collectNodeCommentIds(node));
+  for (const id of [...ids]) {
+    for (const descendant of getCommentDescendantIds(id, comments)) {
+      ids.add(descendant);
+    }
+  }
+  const digests = [...ids].sort().map((id) => {
+    const comment = comments.get(id);
+    return comment ? JSON.stringify(comment) : `missing:${id}`;
+  });
+  return `${JSON.stringify(node)}\u0000${digests.join("\u0000")}`;
+}
+
+/** JSON with time-of-parse values removed, for comparing two parses. */
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (key, entry) =>
+    key === "createdAt" ? undefined : entry,
+  );
+}
+
+/**
+ * Record where each top-level block of `body` starts and ends, so a save can
+ * copy untouched blocks verbatim. The editor document still comes from the
+ * whole-body parse; the block-by-block parse here only supplies boundaries,
+ * and if it disagrees with the whole-body parse in any way the snapshot is
+ * dropped and saving falls back to full re-serialization.
+ */
+function buildCriticSourceSnapshot(
+  body: string,
+  endmatter: string | null,
+  options: MarkdownOptions | undefined,
+  docNodes: JSONContent[],
+  comments: Map<string, CriticComment>,
+): CriticSourceSnapshot | null {
+  try {
+    const protectedBody = protectRichTextRoundTripMarkdown(body);
+    const { parser } = createCriticMarked(
+      options,
+      parseReviewEndmatter(endmatter),
+    );
+    const tokens = parser.lexer(protectedBody);
+    const tokenNodes = tokens.map((token) => {
+      const html = parser.parser([token]) as string;
+      if (!html.trim()) return [];
+      const nodes = (generateJSON(html, extensions) as JSONContent).content;
+      const onlyEmptyParagraph =
+        nodes?.length === 1 &&
+        nodes[0]?.type === "paragraph" &&
+        !nodes[0].content?.length;
+      return onlyEmptyParagraph ? [] : (nodes ?? []);
+    });
+
+    const blockNodes = tokenNodes.flat();
+    if (stableJson(blockNodes) !== stableJson(docNodes)) return null;
+
+    let offset = 0;
+    const tokenInputs = tokens.map((token, index) => {
+      const count = tokenNodes[index]?.length ?? 0;
+      const nodes = docNodes.slice(offset, offset + count);
+      offset += count;
+      return { raw: token.raw, nodes };
+    });
+
+    const snapshot = buildSourceSnapshot({
+      lexedBody: protectedBody,
+      originalBody: body,
+      tokens: tokenInputs,
+      decode: decodeRawMarkdownPlaceholders,
+      nodeKey: (node) => criticNodeKey(node, comments),
+    });
+    return snapshot ? { snapshot, comments: structuredClone(comments) } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Re-key a snapshot against the editor's own JSON for the loaded document
+ * (the editor can normalize node attributes), so an untouched block compares
+ * equal at save time. Returns null when the editor's document does not
+ * line up node for node with the source.
+ */
+export function rebaseCriticSourceSnapshot(
+  source: CriticSourceSnapshot | null,
+  editorDoc: JSONContent,
+  comments: Map<string, CriticComment>,
+): CriticSourceSnapshot | null {
+  if (!source) return null;
+  const expected = source.snapshot.nodes.length;
+  const editorNodes = editorDoc.content ?? [];
+  // The editor appends an empty paragraph after a trailing table or similar
+  // block so the caret has somewhere to go; it is not part of the source.
+  const extra = editorNodes.slice(expected);
+  const onlyEmptyParagraphs = extra.every(
+    (node) => node.type === "paragraph" && !node.content?.length,
+  );
+  if (editorNodes.length < expected || !onlyEmptyParagraphs) return null;
+  const nodes = editorNodes.slice(0, expected);
+  return {
+    snapshot: {
+      ...source.snapshot,
+      nodes: structuredClone(nodes),
+      nodeKeys: nodes.map((node) => criticNodeKey(node, comments)),
+    },
+    comments: structuredClone(comments),
+  };
+}
+
 export function criticMarkdownToEditorState(
   markdown: string,
   options?: MarkdownOptions,
@@ -1432,6 +1681,7 @@ export function criticMarkdownToEditorState(
   comments: Map<string, CriticComment>;
   frontmatter: string | null;
   endmatter: string | null;
+  source: CriticSourceSnapshot | null;
 } {
   const { frontmatter, body, endmatter } = splitYamlDocumentMetadata(markdown);
   const parsedEndmatter = parseReviewEndmatter(endmatter);
@@ -1442,6 +1692,13 @@ export function criticMarkdownToEditorState(
     yamlEndmatter?: string;
   };
   addEndmatterFeedback(comments, parsedEndmatter);
+  const source = buildCriticSourceSnapshot(
+    body,
+    endmatter,
+    options,
+    doc.content ?? [],
+    comments,
+  );
   if (frontmatter) {
     doc.yamlFrontmatter = frontmatter;
   }
@@ -1449,7 +1706,7 @@ export function criticMarkdownToEditorState(
     doc.yamlEndmatter = endmatter;
   }
 
-  return { doc, comments, frontmatter, endmatter };
+  return { doc, comments, frontmatter, endmatter, source };
 }
 
 function collectCriticChangesFromDoc(
@@ -1489,7 +1746,11 @@ function collectCriticChangesFromDoc(
 export function editorStateToCriticMarkdown(
   doc: JSONContent,
   comments: Map<string, CriticComment>,
-  options?: { frontmatter?: string | null; endmatter?: string | null },
+  options?: {
+    frontmatter?: string | null;
+    endmatter?: string | null;
+    source?: CriticSourceSnapshot | null;
+  },
 ): string {
   const html = generateHTML(doc, extensions);
   const service = createTurndownService();
@@ -1505,17 +1766,58 @@ export function editorStateToCriticMarkdown(
   const useEndmatter = Boolean(sourceEndmatter);
   addCriticCommentRule(service, comments, useEndmatter);
   addCriticChangeRule(service, comments, useEndmatter);
-  addCriticCodeBlockRule(service);
+  addCriticCodeBlockRule(service, comments, useEndmatter);
   const endmatter = serializeReviewEndmatter(
     sourceEndmatter,
     comments,
     changes,
   );
+  const source = options?.source ?? null;
+  let body: string;
+  if (source) {
+    const serializeNode = (node: JSONContent) =>
+      normalizeBlockSpacing(
+        service
+          .turndown(generateHTML({ type: "doc", content: [node] }, extensions))
+          .trim(),
+      );
+    const originalService = createTurndownService();
+    addCriticCommentRule(originalService, source.comments, useEndmatter);
+    addCriticChangeRule(originalService, source.comments, useEndmatter);
+    addCriticCodeBlockRule(originalService, source.comments, useEndmatter);
+    const originalMarkdown = new Map<number, string>();
+    body = serializeWithSourceSnapshot({
+      snapshot: source.snapshot,
+      nodes: doc.content ?? [],
+      nodeKey: (node) => criticNodeKey(node, comments),
+      sameContent: (originalIndex, node) => {
+        const original = source.snapshot.nodes[originalIndex];
+        if (!original) return false;
+        if (!originalMarkdown.has(originalIndex)) {
+          originalMarkdown.set(
+            originalIndex,
+            normalizeBlockSpacing(
+              originalService
+                .turndown(
+                  generateHTML(
+                    { type: "doc", content: [original] },
+                    extensions,
+                  ),
+                )
+                .trim(),
+            ),
+          );
+        }
+        return originalMarkdown.get(originalIndex) === serializeNode(node);
+      },
+      serializeNode,
+    });
+  } else {
+    body = normalizeBlockSpacing(`${service.turndown(html).trimEnd()}\n`);
+  }
+
   return appendYamlEndmatter(
-    prependYamlFrontmatter(
-      normalizeBlockSpacing(`${service.turndown(html).trimEnd()}\n`),
-      frontmatter,
-    ),
+    prependYamlFrontmatter(body, frontmatter),
     endmatter,
   );
 }

@@ -2052,4 +2052,111 @@ describe("PageCard editor integration", () => {
     expect(getEditable(rendered.container)).toBe(initialEditable);
     expect(rendered.getEditor().getText()).toContain("Heading");
   });
+
+  describe("save preserves untouched markdown", () => {
+    const source = [
+      "# Title",
+      "",
+      "Intro paragraph with {==highlight==}{>>a note<<} in it.",
+      "",
+      "---",
+      "",
+      "## Table",
+      "",
+      "| Name | Value |",
+      "|------|-------|",
+      "| a    | 1     |",
+      "",
+      "* loose item one",
+      "",
+      "* loose item two",
+      "",
+      "1. First paragraph of item.",
+      "",
+      "   Second paragraph of item.",
+      "",
+      "```bash",
+      "# install",
+      "",
+      "",
+      "npm install",
+      "```",
+      "",
+      "Last paragraph.",
+      "",
+    ].join("\n");
+
+    async function editThenFlush(
+      rendered: RenderedPageCard,
+      edit: (editor: Editor) => void,
+    ) {
+      vi.useFakeTimers();
+      await act(async () => {
+        edit(rendered.getEditor());
+      });
+      await flushReact();
+      await act(async () => {
+        vi.advanceTimersByTime(500);
+        await Promise.resolve();
+      });
+    }
+
+    it("opening a document does not save it", async () => {
+      const rendered = await renderPageCard({
+        page: { id: "preserve-open", title: "Preserve", content: source },
+        selected: true,
+      });
+      vi.useFakeTimers();
+      await act(async () => {
+        vi.advanceTimersByTime(2000);
+        await Promise.resolve();
+      });
+      expect(rendered.onSave).not.toHaveBeenCalled();
+    });
+
+    it("an edit to the last paragraph leaves every other block byte-identical", async () => {
+      const rendered = await renderPageCard({
+        page: { id: "preserve-edit-end", title: "Preserve", content: source },
+        selected: true,
+      });
+      await editThenFlush(rendered, (editor) => {
+        editor.chain().focus("end").insertContent(" Edited.").run();
+      });
+
+      expect(rendered.onSave).toHaveBeenCalledTimes(1);
+      expect(rendered.onSave.mock.calls[0]?.[1]).toBe(
+        source.replace("Last paragraph.", "Last paragraph. Edited."),
+      );
+    });
+
+    it("an edit to the first paragraph leaves later blocks byte-identical", async () => {
+      const rendered = await renderPageCard({
+        page: { id: "preserve-edit-start", title: "Preserve", content: source },
+        selected: true,
+      });
+      await editThenFlush(rendered, (editor) => {
+        let introEnd = -1;
+        editor.state.doc.forEach((node, offset) => {
+          if (introEnd === -1 && node.type.name === "paragraph") {
+            introEnd = offset + node.nodeSize - 1;
+          }
+        });
+        editor.chain().focus().insertContentAt(introEnd, " More.").run();
+      });
+
+      expect(rendered.onSave).toHaveBeenCalledTimes(1);
+      // The edited paragraph is re-serialized (its comment gains the id
+      // metadata upstream adds); every other line is untouched.
+      const saved = String(rendered.onSave.mock.calls[0]?.[1]).split("\n");
+      const original = source.split("\n");
+      expect(saved).toHaveLength(original.length);
+      expect(saved[2]).toMatch(
+        /^Intro paragraph with \{==highlight==\}\{>>a note<<\}\{id="c1"[^}]*\} in it\. More\.$/,
+      );
+      expect([...saved.slice(0, 2), ...saved.slice(3)]).toEqual([
+        ...original.slice(0, 2),
+        ...original.slice(3),
+      ]);
+    });
+  });
 });
