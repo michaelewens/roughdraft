@@ -420,13 +420,6 @@ export function createTurndownService(): TurndownService {
   service.addRule("compactListItem", {
     filter: "li",
     replacement(content, node, options) {
-      // Indent only lines that have content: indenting the blank separator
-      // lines turned them into whitespace-only lines on every save.
-      const trimmed = content
-        .replace(/^\n+/, "")
-        .replace(/\n+$/, "\n")
-        .replace(/\n(?=[^\n])/g, "\n  ");
-
       let prefix = `${options.bulletListMarker} `;
       const parent = node.parentNode;
       if (parent && parent.nodeName === "OL") {
@@ -434,6 +427,20 @@ export function createTurndownService(): TurndownService {
         const index = Array.prototype.indexOf.call(parent.children, node);
         prefix = `${start ? Number(start) + index : index + 1}. `;
       }
+
+      // Continuation lines are indented to the item's content column (two
+      // spaces under "- ", three under "1. "), or a nested list under a
+      // numbered item stops being nested. Only lines with content are
+      // indented: indenting blank separator lines made them whitespace-only.
+      // The editor wraps item text in a paragraph, which Turndown follows
+      // with a blank line; before a nested list that blank line is not in
+      // the source and would make the list loose, so it is dropped.
+      const indent = " ".repeat(prefix.length);
+      const trimmed = content
+        .replace(/^\n+/, "")
+        .replace(/\n+$/, "\n")
+        .replace(/\n\n(?=(?:[-*+]|\d{1,9}[.)])[ \t])/g, "\n")
+        .replace(/\n(?=[^\n])/g, `\n${indent}`);
 
       return (
         prefix +

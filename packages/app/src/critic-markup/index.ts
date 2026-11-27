@@ -26,8 +26,10 @@ import {
   type MarkdownOptions,
 } from "../markdown";
 import {
+  alignNodeKeys,
   buildSourceSnapshot,
   type MarkdownSourceSnapshot,
+  type SourceBlock,
   serializeWithSourceSnapshot,
 } from "./source-snapshot";
 
@@ -1554,6 +1556,26 @@ export function criticMarkdownToRenderedHtml(
 export interface CriticSourceSnapshot {
   snapshot: MarkdownSourceSnapshot;
   comments: Map<string, CriticComment>;
+  /** The emphasis marker the document itself uses, for edited blocks. */
+  emDelimiter: "*" | "_";
+}
+
+/**
+ * Which emphasis marker the source uses most: `*word*` or `_word_`. Edited
+ * blocks are written with the same one, so editing a sentence does not turn
+ * its `*italic*` into `_italic_`. Code spans and fences are ignored.
+ */
+function detectEmphasisDelimiter(body: string): "*" | "_" {
+  const prose = body
+    .replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ \t]*$/gm, "")
+    .replace(/`+[^`\n]*`+/g, "");
+  const stars = (
+    prose.match(/(?<![*\\\w])\*(?![*\s])[^*\n]*?[^*\s\\]\*(?![*\w])/g) ?? []
+  ).length;
+  const underscores = (
+    prose.match(/(?<![_\\\w])_(?![_\s])[^_\n]*?[^_\s\\]_(?![_\w])/g) ?? []
+  ).length;
+  return stars > underscores ? "*" : "_";
 }
 
 function collectNodeReviewIds(node: JSONContent): {
@@ -1668,7 +1690,13 @@ function buildCriticSourceSnapshot(
       const count = tokenNodes[index]?.length ?? 0;
       const nodes = docNodes.slice(offset, offset + count);
       offset += count;
-      return { raw: token.raw, nodes };
+      const listItems =
+        token.type === "list"
+          ? (token as { items?: { raw: string }[] }).items?.map(
+              (item) => item.raw,
+            )
+          : undefined;
+      return { raw: token.raw, nodes, listItems };
     });
 
     const snapshot = buildSourceSnapshot({
@@ -1679,7 +1707,13 @@ function buildCriticSourceSnapshot(
       nodeKey: (node) => criticNodeKey(node, comments),
       forcedNodes: (node) => hasIdOnlyFromPosition(node, body),
     });
-    return snapshot ? { snapshot, comments: structuredClone(comments) } : null;
+    return snapshot
+      ? {
+          snapshot,
+          comments: structuredClone(comments),
+          emDelimiter: detectEmphasisDelimiter(body),
+        }
+      : null;
   } catch {
     return null;
   }
@@ -1708,6 +1742,7 @@ export function rebaseCriticSourceSnapshot(
   if (editorNodes.length < expected || !onlyEmptyParagraphs) return null;
   const nodes = editorNodes.slice(0, expected);
   return {
+    ...source,
     snapshot: {
       ...source.snapshot,
       nodes: structuredClone(nodes),
@@ -1715,6 +1750,85 @@ export function rebaseCriticSourceSnapshot(
     },
     comments: structuredClone(comments),
   };
+}
+
+const listItemMarker = /^( {0,3})([-*+]|\d{1,9}([.)]))[ \t]/;
+
+/**
+ * Write an edited list item by item: an item whose content and comments did
+ * not change is copied from the source exactly, so a comment or edit in one
+ * bullet does not rewrite its neighbours. Returns null when the original
+ * list's item text is not available, so the caller serializes the whole list.
+ */
+function serializeListWithSourceItems(
+  node: JSONContent,
+  original: { node: JSONContent; block: SourceBlock },
+  originalKey: (item: JSONContent) => string,
+  currentKey: (item: JSONContent) => string,
+  serializeNode: (node: JSONContent) => string,
+): string | null {
+  const type = node.type;
+  if (type !== "bulletList" && type !== "orderedList") return null;
+  if (original.node.type !== type) return null;
+  const rawItems = original.block.listItems;
+  const originalItems = original.node.content ?? [];
+  const currentItems = node.content ?? [];
+  if (!rawItems || rawItems.length !== originalItems.length) return null;
+  const marker = rawItems[0]?.match(listItemMarker);
+  if (!marker) return null;
+
+  const bodies = rawItems.map((raw) => raw.replace(/\n\s*$/, ""));
+  const trailings = rawItems.map((raw, index) =>
+    raw.slice(bodies[index]?.length ?? 0),
+  );
+  const { currentToOriginal } = alignNodeKeys(
+    originalItems.map(originalKey),
+    currentItems.map(currentKey),
+  );
+  const ordered = type === "orderedList";
+  const start = Number(node.attrs?.start ?? 1) || 1;
+
+  const serializeItem = (item: JSONContent, index: number) => {
+    let markdown = serializeNode({
+      type,
+      attrs: ordered ? { ...node.attrs, start: start + index } : node.attrs,
+      content: [item],
+    });
+    // Keep the source's marker: a different bullet character or number
+    // delimiter would start a new list.
+    if (!ordered && marker[2] !== "-") {
+      markdown = markdown.replace(/^- /, `${marker[2]} `);
+    }
+    if (ordered && marker[3] === ")") {
+      markdown = markdown.replace(/^(\d+)\. /, "$1) ");
+    }
+    return markdown;
+  };
+
+  const texts = currentItems.map((item, index) => {
+    const match = currentToOriginal[index] ?? -1;
+    // A numbered item copied to a new position would keep its old number.
+    const reusable = match !== -1 && (!ordered || match === index);
+    return reusable ? (bodies[match] ?? "") : serializeItem(item, index);
+  });
+
+  let output = "";
+  texts.forEach((text, index) => {
+    if (index > 0) {
+      const previous = currentToOriginal[index - 1] ?? -1;
+      const next = currentToOriginal[index] ?? -1;
+      let separator =
+        previous !== -1 && previous < rawItems.length - 1
+          ? trailings[previous]
+          : next > 0
+            ? trailings[next - 1]
+            : trailings[0];
+      if (!separator?.includes("\n")) separator = "\n";
+      output += separator;
+    }
+    output += text;
+  });
+  return output;
 }
 
 export function criticMarkdownToEditorState(
@@ -1819,6 +1933,7 @@ export function editorStateToCriticMarkdown(
   const source = options?.source ?? null;
   let body: string;
   if (source) {
+    service.options.emDelimiter = source.emDelimiter;
     const serializeNode = (node: JSONContent) =>
       normalizeBlockSpacing(
         service
@@ -1826,6 +1941,7 @@ export function editorStateToCriticMarkdown(
           .trim(),
       );
     const originalService = createTurndownService();
+    originalService.options.emDelimiter = source.emDelimiter;
     addCriticCommentRule(originalService, source.comments, useEndmatter);
     addCriticChangeRule(originalService, source.comments, useEndmatter);
     addCriticCodeBlockRule(originalService, source.comments, useEndmatter);
@@ -1861,6 +1977,14 @@ export function editorStateToCriticMarkdown(
         return originalMarkdown.get(originalIndex) === serializeNode(node);
       },
       serializeNode,
+      serializeEditedNode: (node, original) =>
+        serializeListWithSourceItems(
+          node,
+          original,
+          (item) => criticNodeKey(item, source.comments),
+          (item) => criticNodeKey(item, comments),
+          serializeNode,
+        ),
     });
   } else {
     body = normalizeBlockSpacing(`${service.turndown(html).trimEnd()}\n`);

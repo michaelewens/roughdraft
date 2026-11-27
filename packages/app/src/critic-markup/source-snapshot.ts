@@ -61,6 +61,11 @@ export interface SourceBlock {
   nodeEnd: number;
   firstType: string;
   lastType: string;
+  /**
+   * For a block that is one list: the original text of each item, including
+   * the line breaks after it. Joined, they give `source`.
+   */
+  listItems?: string[];
 }
 
 export interface MarkdownSourceSnapshot {
@@ -82,6 +87,8 @@ export interface MarkdownSourceSnapshot {
 export interface SnapshotTokenInput {
   raw: string;
   nodes: JSONContent[];
+  /** Raw text of each item when the token is a list. */
+  listItems?: string[];
 }
 
 export function buildSourceSnapshot(options: {
@@ -120,7 +127,12 @@ export function buildSourceSnapshot(options: {
 
     slots.push(pending);
     pending = trailing?.[0] ?? "";
+    const listItems =
+      token.nodes.length === 1 && token.listItems?.length
+        ? token.listItems
+        : undefined;
     blocks.push({
+      ...(listItems ? { listItems } : {}),
       source: content,
       nodeStart: nodes.length,
       nodeEnd: nodes.length + token.nodes.length,
@@ -142,10 +154,17 @@ export function buildSourceSnapshot(options: {
   slots.push(pending);
 
   const decodedSlots = slots.map(decode);
-  const decodedBlocks = blocks.map((block) => ({
-    ...block,
-    source: decode(block.source),
-  }));
+  const decodedBlocks = blocks.map((block) => {
+    const source = decode(block.source);
+    const items = block.listItems?.map(decode);
+    // Item text is only usable when it adds up to the block exactly.
+    const itemsFit =
+      items !== undefined && items.join("").replace(/\s+$/, "") === source;
+    const { listItems: _unused, ...rest } = block;
+    return itemsFit
+      ? { ...rest, source, listItems: items }
+      : { ...rest, source };
+  });
 
   let rebuilt = decodedSlots[0] ?? "";
   decodedBlocks.forEach((block, index) => {
@@ -186,7 +205,7 @@ export function buildSourceSnapshot(options: {
 
 const MAX_LCS_CELLS = 4_000_000;
 
-function alignNodeKeys(
+export function alignNodeKeys(
   originalKeys: string[],
   currentKeys: string[],
 ): { originalToCurrent: number[]; currentToOriginal: number[] } {
@@ -315,6 +334,8 @@ type Piece =
   | {
       kind: "run";
       nodes: number[];
+      /** Original blocks this run replaces, in order. */
+      replaced: number[];
       /** Slot before the run and slot after it, in original numbering. */
       slotBefore: number;
       slotAfter: number;
@@ -362,6 +383,15 @@ export function serializeWithSourceSnapshot(options: {
   nodeKey: (node: JSONContent) => string;
   sameContent: (originalIndex: number, node: JSONContent) => boolean;
   serializeNode: (node: JSONContent) => string;
+  /**
+   * Serialize an edited node that took the place of an original block of the
+   * same type, so the caller can reuse the parts of it that did not change
+   * (list items). Return null to fall back to `serializeNode`.
+   */
+  serializeEditedNode?: (
+    node: JSONContent,
+    original: { node: JSONContent; index: number; block: SourceBlock },
+  ) => string | null;
   onUntouchedNode?: (node: JSONContent) => void;
 }): string {
   const { snapshot, nodes } = options;
@@ -403,9 +433,16 @@ export function serializeWithSourceSnapshot(options: {
   const flushRun = (nextBlock: number) => {
     if (run.length === 0) return;
     const replacesOriginal = nextBlock - lastBlock > 1;
+    const replaced: number[] = [];
+    if (replacesOriginal) {
+      for (let block = lastBlock + 1; block < nextBlock; block += 1) {
+        replaced.push(block);
+      }
+    }
     pieces.push({
       kind: "run",
       nodes: run,
+      replaced,
       slotBefore: lastBlock + 1,
       slotAfter: replacesOriginal ? nextBlock : lastBlock + 1,
     });
@@ -499,12 +536,35 @@ export function serializeWithSourceSnapshot(options: {
       continue;
     }
 
+    // Pair each edited node with the first unused replaced original block
+    // that holds a single node of the same type.
+    const unpaired = piece.replaced.filter((blockIndex) => {
+      const block = snapshot.blocks[blockIndex];
+      return block !== undefined && block.nodeEnd - block.nodeStart === 1;
+    });
+    const originalFor = (node: JSONContent) => {
+      const at = unpaired.findIndex(
+        (blockIndex) =>
+          snapshot.nodes[snapshot.blocks[blockIndex]?.nodeStart ?? -1]?.type ===
+          node.type,
+      );
+      if (at === -1) return null;
+      const blockIndex = unpaired.splice(0, at + 1).at(-1) ?? -1;
+      const block = snapshot.blocks[blockIndex];
+      const originalNode = block ? snapshot.nodes[block.nodeStart] : undefined;
+      if (!block || !originalNode || forced.has(block.nodeStart)) return null;
+      return { node: originalNode, index: block.nodeStart, block };
+    };
+
     const serialized = piece.nodes
       .map((nodeIndex) => {
         const node = nodes[nodeIndex];
-        return node
-          ? { node, markdown: options.serializeNode(node).trim() }
-          : null;
+        if (!node) return null;
+        const original = options.serializeEditedNode ? originalFor(node) : null;
+        const markdown =
+          (original && options.serializeEditedNode?.(node, original)) ??
+          options.serializeNode(node);
+        return { node, markdown: markdown.trim() };
       })
       .filter(
         (entry): entry is { node: JSONContent; markdown: string } =>
