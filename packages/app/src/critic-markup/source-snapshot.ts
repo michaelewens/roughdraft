@@ -15,6 +15,45 @@ import type { JSONContent } from "@tiptap/core";
  * spacing around them.
  */
 
+const atxHeadingLine = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const fenceLine = /^ {0,3}(`{3,}|~{3,})/;
+const thematicBreakLine = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+
+function fenceIsClosed(lines: string[]): boolean {
+  const open = lines[0]?.match(fenceLine)?.[1];
+  if (!open || lines.length < 2) return false;
+  const close = lines.at(-1)?.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)?.[1];
+  return Boolean(close && close[0] === open[0] && close.length >= open.length);
+}
+
+/**
+ * The node type to use for blank-line decisions at one edge of a source
+ * block. Only an ATX heading, a closed fenced code block and a thematic break
+ * can sit directly against a neighbour without merging into it; a setext
+ * heading or an indented code block has the same node type but not that
+ * property, so it is reported under a type that always gets a blank line.
+ */
+function boundaryType(
+  source: string,
+  type: string,
+  edge: "first" | "last",
+): string {
+  const lines = source.split("\n");
+  const line = (edge === "first" ? lines[0] : lines.at(-1)) ?? "";
+  if (type === "heading") {
+    return atxHeadingLine.test(line) ? type : "sourceHeading";
+  }
+  if (type === "codeBlock") {
+    return fenceLine.test(lines[0] ?? "") && fenceIsClosed(lines)
+      ? type
+      : "sourceCodeBlock";
+  }
+  if (type === "horizontalRule") {
+    return thematicBreakLine.test(line) ? type : "sourceBreak";
+  }
+  return type;
+}
+
 export interface SourceBlock {
   /** Original markdown of the block, without its trailing line breaks. */
   source: string;
@@ -85,8 +124,16 @@ export function buildSourceSnapshot(options: {
       source: content,
       nodeStart: nodes.length,
       nodeEnd: nodes.length + token.nodes.length,
-      firstType: token.nodes[0]?.type ?? "paragraph",
-      lastType: token.nodes.at(-1)?.type ?? "paragraph",
+      firstType: boundaryType(
+        decode(content),
+        token.nodes[0]?.type ?? "paragraph",
+        "first",
+      ),
+      lastType: boundaryType(
+        decode(content),
+        token.nodes.at(-1)?.type ?? "paragraph",
+        "last",
+      ),
     });
     nodes.push(...token.nodes);
   }
@@ -105,6 +152,22 @@ export function buildSourceSnapshot(options: {
     rebuilt += block.source + (decodedSlots[index + 1] ?? "");
   });
   if (rebuilt !== options.originalBody) return null;
+
+  // Text between blocks that is not whitespace (link reference definitions)
+  // cannot be placed safely around inserted or removed blocks; a fenced code
+  // block without a closing fence swallows anything written after it; and
+  // CRLF sources are not lexed byte for byte. Such documents save through
+  // the full serializer instead.
+  if (decodedSlots.some((slot) => slot.trim().length > 0)) return null;
+  if (options.originalBody.includes("\r")) return null;
+  if (
+    decodedBlocks.some((block) => {
+      const lines = block.source.split("\n");
+      return fenceLine.test(lines[0] ?? "") && !fenceIsClosed(lines);
+    })
+  ) {
+    return null;
+  }
 
   const forcedNodes: number[] = [];
   nodes.forEach((node, index) => {

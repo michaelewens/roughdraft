@@ -551,7 +551,10 @@ export function createTurndownService(): TurndownService {
 
 const turndown = createTurndownService();
 
-const fenceOpenPattern = /^ {0,3}(`{3,}|~{3,})/;
+// Turndown only writes fenced code, so any indentation is a fence (fences
+// inside nested list items sit four or more spaces in). A backtick line
+// whose info string holds a backtick is inline code, not a fence.
+const fenceOpenPattern = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 
 /**
  * Collapse runs of blank lines outside fenced code blocks to a single blank
@@ -569,7 +572,7 @@ export function normalizeBlockSpacing(md: string): string {
   for (const line of lines) {
     if (fence) {
       output.push(line);
-      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      const close = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
       if (
         close?.[1] &&
         close[1][0] === fence.char &&
@@ -582,7 +585,7 @@ export function normalizeBlockSpacing(md: string): string {
     }
 
     const open = line.match(fenceOpenPattern);
-    if (open?.[1]) {
+    if (open?.[1] && !(open[1][0] === "`" && open[2]?.includes("`"))) {
       fence = { char: open[1][0] ?? "`", length: open[1].length };
       output.push(line);
       previousBlank = false;

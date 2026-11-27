@@ -1,8 +1,7 @@
 packages:
   - "packages/*"
+# pnpm 11 ignores the "pnpm.onlyBuiltDependencies" field in package.json;
+# this is the same permission (both packages may run their build scripts).
 allowBuilds:
-  esbuild: false
-  msw: false
-onlyBuiltDependencies:
-  - esbuild
-  - msw
+  esbuild: true
+  msw: true

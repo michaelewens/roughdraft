@@ -2057,7 +2057,7 @@ describe("PageCard editor integration", () => {
     const source = [
       "# Title",
       "",
-      "Intro paragraph with {==highlight==}{>>a note<<} in it.",
+      'Intro paragraph with {==highlight==}{>>a note<<}{id="c1" by="user" at="2026-01-01T00:00:00.000Z"} in it.',
       "",
       "---",
       "",

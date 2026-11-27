@@ -1061,6 +1061,8 @@ function addCriticCommentRule(
   });
 }
 
+const literalText = (element: HTMLElement) => element.textContent ?? "";
+
 /**
  * Serialize the contents of a <code> element that carries review marks.
  * Text is taken literally (it is code), so line breaks and spacing survive;
@@ -1095,17 +1097,22 @@ function serializeCriticCodeContent(
       } catch {
         commentIds = [];
       }
-      const changeElement = childElement.querySelector(
-        "span[data-critic-change-kind]",
-      );
-      if (changeElement instanceof HTMLElement) {
+      // A comment attached to exactly one suggestion is written on the
+      // suggestion; anything else under the comment is highlighted text.
+      const onlyChild =
+        childElement.childNodes.length === 1 ? childElement.firstChild : null;
+      if (
+        onlyChild instanceof HTMLElement &&
+        onlyChild.hasAttribute("data-critic-change-kind")
+      ) {
         result += serializeCriticChangeElement(
           service,
-          changeElement,
-          changeElement.textContent ?? "",
+          onlyChild,
+          onlyChild.textContent ?? "",
           comments,
           commentIds,
           useEndmatter,
+          literalText,
         );
         continue;
       }
@@ -1120,7 +1127,13 @@ function serializeCriticCodeContent(
         comments,
         useEndmatter,
       );
-      result += commentBlocks ? `{==${text}==}${commentBlocks}` : text;
+      if (!commentBlocks) {
+        result += text;
+      } else if (text === unanchoredCommentSentinel) {
+        result += commentBlocks;
+      } else {
+        result += `{==${text}==}${commentBlocks}`;
+      }
       continue;
     }
 
@@ -1132,6 +1145,7 @@ function serializeCriticCodeContent(
         comments,
         [],
         useEndmatter,
+        literalText,
       );
       continue;
     }
@@ -1266,6 +1280,8 @@ function serializeCriticChangeElement(
   comments: Map<string, CriticComment>,
   extraCommentIds: string[] = [],
   useEndmatter = false,
+  replacementText: (element: HTMLElement) => string = (replacement) =>
+    service.turndown(replacement.innerHTML).trim(),
 ) {
   const change = getElementChangeAttrs(element);
 
@@ -1316,7 +1332,7 @@ function serializeCriticChangeElement(
       change.changeId,
     )
   ) {
-    const replacement = service.turndown(nextElement.innerHTML).trim();
+    const replacement = replacementText(nextElement);
     return `{~~${content}~>${replacement}~~}${metadata}${commentBlocks}`;
   }
 
@@ -1540,20 +1556,47 @@ export interface CriticSourceSnapshot {
   comments: Map<string, CriticComment>;
 }
 
-function collectNodeCommentIds(node: JSONContent): string[] {
-  const ids = new Set<string>();
+function collectNodeReviewIds(node: JSONContent): {
+  commentIds: string[];
+  changeIds: string[];
+} {
+  const commentIds = new Set<string>();
+  const changeIds = new Set<string>();
   const visit = (current: JSONContent) => {
     for (const mark of current.marks ?? []) {
       if (mark.type === "commentRef" && Array.isArray(mark.attrs?.commentIds)) {
         for (const id of mark.attrs.commentIds as unknown[]) {
-          if (typeof id === "string") ids.add(id);
+          if (typeof id === "string") commentIds.add(id);
         }
+      }
+      if (
+        mark.type === "criticChange" &&
+        typeof mark.attrs?.changeId === "string"
+      ) {
+        changeIds.add(mark.attrs.changeId);
       }
     }
     for (const child of current.content ?? []) visit(child);
   };
   visit(node);
-  return [...ids];
+  return { commentIds: [...commentIds], changeIds: [...changeIds] };
+}
+
+function collectNodeCommentIds(node: JSONContent): string[] {
+  return collectNodeReviewIds(node).commentIds;
+}
+
+/**
+ * A comment or suggestion written without an id gets one by position when
+ * the file is read. Copying such a block verbatim while other blocks are
+ * re-serialized with explicit ids can hand its id to a different item on the
+ * next load, so these blocks are always re-serialized (which writes the id).
+ */
+function hasIdOnlyFromPosition(node: JSONContent, body: string): boolean {
+  const { commentIds, changeIds } = collectNodeReviewIds(node);
+  return [...commentIds, ...changeIds].some(
+    (id) => !body.includes(`id="${id}"`) && !body.includes(`{#${id}}`),
+  );
 }
 
 /**
@@ -1634,6 +1677,7 @@ function buildCriticSourceSnapshot(
       tokens: tokenInputs,
       decode: decodeRawMarkdownPlaceholders,
       nodeKey: (node) => criticNodeKey(node, comments),
+      forcedNodes: (node) => hasIdOnlyFromPosition(node, body),
     });
     return snapshot ? { snapshot, comments: structuredClone(comments) } : null;
   } catch {
@@ -1790,9 +1834,15 @@ export function editorStateToCriticMarkdown(
       snapshot: source.snapshot,
       nodes: doc.content ?? [],
       nodeKey: (node) => criticNodeKey(node, comments),
+      // Second chance for a node whose comment data changed but whose
+      // content did not (an endmatter reply): reuse the source only when the
+      // editor content is identical and the markdown would not change.
+      // Equal markdown alone is not enough; Turndown does not escape, so
+      // different content can serialize the same.
       sameContent: (originalIndex, node) => {
         const original = source.snapshot.nodes[originalIndex];
         if (!original) return false;
+        if (JSON.stringify(original) !== JSON.stringify(node)) return false;
         if (!originalMarkdown.has(originalIndex)) {
           originalMarkdown.set(
             originalIndex,

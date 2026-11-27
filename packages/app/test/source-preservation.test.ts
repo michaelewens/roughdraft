@@ -41,9 +41,7 @@ describe("saving with the source snapshot", () => {
       "",
       "***",
       "",
-      "Text with a [link][ref].",
-      "",
-      "[ref]: https://example.com",
+      "Text with a [link](https://example.com).",
       "",
     ].join("\n");
     const state = load(source);
@@ -61,27 +59,114 @@ describe("saving with the source snapshot", () => {
     expect(save(state, nodes)).toBe("Setup:\n1. one\n2. two\n\nTail edited.\n");
   });
 
-  it("edits the right block when a setext heading and a link definition shift block counts", () => {
+  it("edits the right block after a setext heading and keeps the heading", () => {
+    const source = "Title\n=====\nIntro.\n\nTail.\n";
+    const state = load(source);
+    const nodes = structuredClone(state.doc.content ?? []);
+    nodes[1] = withText(nodes[1] as JSONContent, "Edited intro.");
+
+    // The edited paragraph gets a blank line after the setext underline;
+    // nothing else changes.
+    expect(save(state, nodes)).toBe("Title\n=====\n\nEdited intro.\n\nTail.\n");
+  });
+
+  it("does not use a snapshot for a document with link reference definitions", () => {
+    const state = criticMarkdownToEditorState(
+      "See [link][ref].\n\nEdit one.\n\n[ref]: /target\n\nEdit two.\n",
+    );
+    expect(state.source).toBeNull();
+  });
+
+  it("does not use a snapshot for an unclosed fence or CRLF line endings", () => {
+    expect(
+      criticMarkdownToEditorState("Intro.\n\n```js\ncode\n").source,
+    ).toBeNull();
+    expect(
+      criticMarkdownToEditorState("# Title\r\n\r\nPara.\r\n").source,
+    ).toBeNull();
+  });
+
+  it("keeps two id-less comments distinct after their blocks swap places", () => {
+    const source = "A {==a==}{>>note A<<}.\n\nB {==b==}{>>note B<<}.\n";
+    const state = load(source);
+    const nodes = structuredClone(state.doc.content ?? []);
+    nodes.reverse();
+
+    const reloaded = criticMarkdownToEditorState(save(state, nodes));
+    const bodies = [...reloaded.comments.values()].map((c) => c.content).sort();
+    expect(bodies).toEqual(["note A", "note B"]);
+  });
+
+  it("keeps a paragraph separate from a following setext heading", () => {
+    const state = load("# Old\nTitle\n=====\n");
+    const nodes = structuredClone(state.doc.content ?? []);
+    nodes[0] = {
+      type: "paragraph",
+      content: [{ type: "text", text: "Intro" }],
+    };
+
+    const reloaded = criticMarkdownToEditorState(save(state, nodes));
+    expect(reloaded.doc.content?.map((node) => node.type)).toEqual([
+      "paragraph",
+      "heading",
+    ]);
+  });
+
+  it("keeps an indented code block separate from a paragraph before it", () => {
+    const state = load("# Heading\n    indented code\n");
+    const nodes = structuredClone(state.doc.content ?? []);
+    nodes[0] = {
+      type: "paragraph",
+      content: [{ type: "text", text: "Intro" }],
+    };
+
+    const reloaded = criticMarkdownToEditorState(save(state, nodes));
+    expect(reloaded.doc.content?.map((node) => node.type)).toEqual([
+      "paragraph",
+      "codeBlock",
+    ]);
+  });
+
+  it("does not undo an edit that serializes the same as the source", () => {
+    const state = load("\\*\\*word\\*\\*\n\nTail.\n");
+    const nodes = structuredClone(state.doc.content ?? []);
+    nodes[0] = {
+      type: "paragraph",
+      content: [{ type: "text", text: "word", marks: [{ type: "bold" }] }],
+    };
+
+    const reloaded = criticMarkdownToEditorState(save(state, nodes));
+    expect(JSON.stringify(reloaded.doc.content?.[0])).toContain('"bold"');
+  });
+
+  it("copies a block verbatim when only an endmatter reply was added", () => {
     const source = [
-      "Title",
-      "=====",
-      "Intro.",
+      "Para {==one==}{>>Root<<}{#c1}  with  spacing.",
       "",
-      "[ref]: /target",
+      "| a |  b |",
+      "|---|---|",
       "",
-      "Tail.",
+      "---",
+      "comments:",
+      "  c1:",
+      "    by: user",
+      '    at: "2026-01-01T00:00:00.000Z"',
       "",
     ].join("\n");
     const state = load(source);
-    const nodes = structuredClone(state.doc.content ?? []);
-    const intro = nodes.findIndex(
-      (node) =>
-        node.type === "paragraph" && JSON.stringify(node).includes("Intro."),
-    );
-    expect(intro).toBeGreaterThan(-1);
-    nodes[intro] = withText(nodes[intro] as JSONContent, "Edited intro.");
+    const comments = new Map(state.comments);
+    comments.set("c2", {
+      id: "c2",
+      content: "A reply",
+      createdAt: "2026-01-02T00:00:00.000Z",
+      authorType: "ai",
+      authorId: null,
+      parentCommentId: "c1",
+    });
 
-    expect(save(state, nodes)).toBe(source.replace("Intro.", "Edited intro."));
+    const saved = save(state, state.doc.content ?? [], comments);
+    expect(saved.startsWith(source.split("\n---\n")[0] ?? "")).toBe(true);
+    expect(saved).toContain("A reply");
   });
 
   it("puts a blank line before a thematic break that replaces a heading under a paragraph", () => {
@@ -96,6 +181,60 @@ describe("saving with the source snapshot", () => {
     expect(
       criticMarkdownToEditorState(saved).doc.content?.map((node) => node.type),
     ).toEqual(["paragraph", "horizontalRule"]);
+  });
+
+  it("writes a suggestion inside code without Markdown escaping", () => {
+    const state = load("```js\nlet {~~foo_bar~>baz_qux~~} = 1;\n```\n");
+
+    expect(save(state, state.doc.content ?? [])).toContain(
+      "{~~foo_bar~>baz_qux~~}",
+    );
+  });
+
+  it("keeps code text around a suggestion that shares a comment", () => {
+    const comment = {
+      id: "c1",
+      content: "check",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      authorType: "user" as const,
+      authorId: null,
+    };
+    const ref = { type: "commentRef", attrs: { commentIds: ["c1"] } };
+    const doc: JSONContent = {
+      type: "doc",
+      content: [
+        {
+          type: "codeBlock",
+          attrs: { language: "js" },
+          content: [
+            { type: "text", text: "const x = 1", marks: [ref] },
+            {
+              type: "text",
+              text: " + 2",
+              marks: [
+                ref,
+                {
+                  type: "criticChange",
+                  attrs: {
+                    kind: "addition",
+                    changeId: "s1",
+                    createdAt: "2026-01-01T00:00:00.000Z",
+                    authorType: "user",
+                    authorId: null,
+                  },
+                },
+              ],
+            },
+            { type: "text", text: ";", marks: [ref] },
+          ],
+        },
+      ],
+    };
+
+    const saved = editorStateToCriticMarkdown(doc, new Map([["c1", comment]]));
+    expect(saved).toContain("const x = 1");
+    expect(saved).toContain("+ 2");
+    expect(saved).toMatch(/;==\}\{>>check<<\}/);
   });
 
   it("keeps blank lines inside a commented code block when the comment changes (#125)", () => {

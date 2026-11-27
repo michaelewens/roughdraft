@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  normalizeBlockSpacing,
   rawMarkdownBlockAttribute,
   splitYamlFrontmatter,
   toHtml,
@@ -145,6 +146,20 @@ describe("normalizeBlockSpacing", () => {
     ].join("\n");
 
     expect(toMarkdown(toHtml(fenced))).toBe(fenced);
+  });
+
+  it("treats a line of inline code with backticks as text, not a fence", () => {
+    const markdown = "```a``b``` is inline code.\n\n\n\nNext.\n";
+
+    expect(normalizeBlockSpacing(markdown)).toBe(
+      "```a``b``` is inline code.\n\nNext.\n",
+    );
+  });
+
+  it("leaves blank lines inside a fence nested four spaces deep", () => {
+    const markdown = "- outer\n\n    ```bash\n    one\n\n\n    two\n    ```\n";
+
+    expect(normalizeBlockSpacing(markdown)).toBe(markdown);
   });
 
   it("keeps a multi-paragraph list item as two paragraphs", () => {
