@@ -14,6 +14,36 @@ Branch of `Lex-Inc/roughdraft` at `686919e` (0.1.10). Generated 2026-11-27.
 8. **"Close window"** after the review handoff replaces the tab with `about:blank` instead of calling `window.close()`.
 9. **`pnpm-workspace.yaml`** declares the build-script permissions pnpm 11 needs (it ignores the `pnpm` field in `package.json`).
 
+## Branch `fix/suggestions-with-snapshot` (2026-11-27)
+
+Follow-up to the live test of 2026-11-27 (`~/code/roughdraft-fork-tests/2026-11-27_live/`).
+
+**Findings.** In controlled runs on a fresh copy of that test's `original.md` (real browser and jsdom), the fork saved Suggesting-mode typing as suggestions and a saved comment as a comment, the same as upstream `686919e`. The test file's plain-text edits match what Editing mode produces (the fork opens in Editing). Typing a comment without clicking its Save button loses the comment text in both builds. The fork did rewrite the whole list containing the commented bullet.
+
+**Changes.**
+
+1. An edited list is written item by item: items whose content and comments did not change are copied from the source. Indented lists and lists whose start number changed are still written whole.
+2. A nested list is no longer preceded by a blank line, and under a numbered item it is indented to the item's content column (three spaces under `1. `), so it stays nested.
+3. Edited blocks use the emphasis marker the document already uses (`*x*` or `_x_`), chosen by counting outside code and link targets; emphasis whose text contains that marker uses the other one.
+
+**Tests added.** A copy of the live test's `original.md` is a fixture (`packages/app/test/fixtures/markdown/live-2026-11-27-original.md`). PageCard tests switch Editing to Suggesting and check a substitution, a deletion and an insertion, a comment on one list item, and an added bullet; serializer tests cover list items, markers, start numbers, nested lists and emphasis. The new tests fail on `a77afaf` and pass on this branch.
+
+**Real browser check.** Built fork on its own port, fresh copy of `original.md`, driven through terminal-browser: switch to Suggesting, replace `build`, delete `flow`, insert `XYZ`, comment on `enhancement` and click Save, add a bullet after the Posture item, click I'm done. `diff` against the original: 6 changed or added lines, all in the edited paragraph, the commented bullet and the new bullet:
+
+    3c3
+    < How we outline, refine, and flow-review a chapter of *Opening Private Markets*. Derived from the Ch 5 (liquidity) and Ch 6 (valuation) build sessions, 2026-06-07. Repeat this for every remaining chapter.
+    ---
+    > How we outline, refine, and {--flow--}{id="s2" by="user" at="2026-11-27T19:04:14.767Z"}-review a chapter of *Opening Private Markets*. Derived from the Ch 5 (liquidity) and Ch 6 (valuation) {~~build~>awefawef~~}{id="s1" by="user" at="2026-11-27T19:04:13.181Z"} sessions, 2026-06-07. Repeat this for every remaining chapter{++XYZ++}{id="s3" by="user" at="2026-11-27T19:04:15.903Z"}.
+    10c10
+    < - **Two pitches** (the testable benefits): **return enhancement, diversification.** Market completeness is the *setting, not a pitch* (updated 2026-08-02; was listed as a third pitch). The **"push"** (institutions have it, it isn't fair) is *motivation, not a benefit* — keep both the setting and the push out of the benefit list.
+    ---
+    > - **Two pitches** (the testable benefits): **return** {==**enhancement**==}{>>This is a comment.<<}{id="c1" by="user" at="2026-11-27T19:04:17.744Z"}**, diversification.** Market completeness is the *setting, not a pitch* (updated 2026-08-02; was listed as a third pitch). The **"push"** (institutions have it, it isn't fair) is *motivation, not a benefit* — keep both the setting and the push out of the benefit list.
+    15a16,17
+    >   {++⁠Added a bullet++}{id="s4" by="user" at="2026-11-27T19:04:20.585Z"}
+    >
+
+**Review.** Codex and Gemini reviewed the diff. Fixed from their findings: indented lists, changed or zero start numbers, the blank-line rule inside fenced code, an emptied item, adding to a one-item list, emphasis containing the marker, and the marker detector's handling of code and links. Each has a test.
+
 ## Sources
 
 | Change | Source |
@@ -28,6 +58,10 @@ Not adopted: aakashd `ec3b2ec` (block matching by position could put an edit in 
 
 ## Commits
 
+- `c97a1b6` fix(editor): address Codex and Gemini review of list and emphasis preservation
+- `a165734` test: cases from the Codex and Gemini review of list and emphasis preservation
+- `6eb9ec5` fix(editor): rewrite only the edited list item; keep nested lists and emphasis style
+- `0aefbdb` test: reproduce the 2026-11-27 live test (suggestions, comment, list rewrite)
 - `a6d1435` fix(editor): address Codex and Gemini review of source preservation
 - `45404d4` fix(editor): copy the source text between two untouched neighbouring blocks
 - `5a34dd6` chore: undo unrelated import reordering from a biome assist pass
@@ -44,10 +78,10 @@ Not adopted: aakashd `ec3b2ec` (block matching by position could put an edit in 
 | Package | Upstream `686919e` | This branch |
 |---|---|---|
 | @roughdraft/rfm | 29/29 passed | 29/29 passed |
-| @roughdraft/app | 225/225 passed | 250/250 passed |
+| @roughdraft/app | 225/225 passed | 265/265 passed |
 | @roughdraft/server | 120/120 passed | 120/120 passed |
 
-`pnpm test:smoke` (Playwright) was not run.
+`pnpm test:smoke` (Playwright) was not run: its headless browser is not installed on this machine.
 
 ## Round trip on copies of real documents
 
@@ -73,7 +107,9 @@ Built servers run on separate ports and state directories, pages opened in termi
 
 ## Known limits
 
-- A block that is edited is re-serialized in full, so formatting inside it is normalized (for example `*word*` becomes `_word_`).
+- A block that is edited is re-serialized in full, so formatting inside it can be normalized. Emphasis keeps the document's marker (`*word*` or `_word_`), and in a list only the edited items are re-serialized.
+- A suggested new list item is written the way upstream writes it: a `{++…++}` paragraph inside the previous item.
+- A comment typed into its box but not saved with the comment's Save button is written as an empty comment (`{>><<}`) and its text is lost (same as upstream).
 - Documents with link reference definitions, an unclosed fence or CRLF line endings save through the full serializer.
 - Blocks containing a comment or suggestion written without an id are re-serialized on every save, which adds the id.
 - YAML endmatter entries without an anchor in the text are dropped on save (upstream behavior).
