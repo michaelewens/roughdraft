@@ -291,4 +291,67 @@ describe("saving with the source snapshot", () => {
       "# A\n\nNew paragraph.\n\n| x |  y |\n|---|---|\n| 1 |  2 |\n\n* item\n",
     );
   });
+
+  describe("lists", () => {
+    const editFirstText = (node: JSONContent, from: string, to: string) =>
+      JSON.parse(JSON.stringify(node).replace(from, to)) as JSONContent;
+
+    it("rewrites only the edited item and keeps its neighbours byte-for-byte", () => {
+      const source =
+        "Intro.\n\n- one *x*\n- two __y__\n  - nested *z*\n- three\n\nTail.\n";
+      const state = load(source);
+      const nodes = structuredClone(state.doc.content ?? []);
+      nodes[1] = editFirstText(nodes[1] as JSONContent, '"three"', '"three!"');
+
+      expect(save(state, nodes)).toBe(
+        "Intro.\n\n- one *x*\n- two __y__\n  - nested *z*\n- three!\n\nTail.\n",
+      );
+    });
+
+    it("writes an added item with the list's own bullet character", () => {
+      const source = "* one\n* two\n";
+      const state = load(source);
+      const nodes = structuredClone(state.doc.content ?? []);
+      const list = nodes[0] as JSONContent;
+      const items = list.content ?? [];
+      list.content = [
+        ...items,
+        editFirstText(items[1] as JSONContent, '"two"', '"three"'),
+      ];
+
+      expect(save(state, nodes)).toBe("* one\n* two\n* three\n");
+    });
+
+    it("keeps a numbered list's ) delimiter on an edited item", () => {
+      const state = load("1) one\n2) two\n");
+      const nodes = structuredClone(state.doc.content ?? []);
+      nodes[0] = editFirstText(nodes[0] as JSONContent, '"two"', '"deux"');
+
+      expect(save(state, nodes)).toBe("1) one\n2) deux\n");
+    });
+
+    it("keeps the blank lines of a loose list around an edited item", () => {
+      const state = load("- one\n\n- two\n\n- three\n");
+      const nodes = structuredClone(state.doc.content ?? []);
+      nodes[0] = editFirstText(nodes[0] as JSONContent, '"two"', '"2"');
+
+      expect(save(state, nodes)).toBe("- one\n\n- 2\n\n- three\n");
+    });
+  });
+
+  it("writes emphasis in an edited block with the marker the document uses", () => {
+    const stars = load("A *b* c.\n\nTail *t*.\n");
+    const starNodes = structuredClone(stars.doc.content ?? []);
+    starNodes[0] = JSON.parse(
+      JSON.stringify(starNodes[0]).replace('" c."', '" c!"'),
+    ) as JSONContent;
+    expect(save(stars, starNodes)).toBe("A *b* c!\n\nTail *t*.\n");
+
+    const underscores = load("A _b_ c.\n\nTail _t_.\n");
+    const underscoreNodes = structuredClone(underscores.doc.content ?? []);
+    underscoreNodes[0] = JSON.parse(
+      JSON.stringify(underscoreNodes[0]).replace('" c."', '" c!"'),
+    ) as JSONContent;
+    expect(save(underscores, underscoreNodes)).toBe("A _b_ c!\n\nTail _t_.\n");
+  });
 });

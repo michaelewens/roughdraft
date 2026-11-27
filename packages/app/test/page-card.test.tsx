@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { Editor } from "@tiptap/react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -2157,6 +2159,153 @@ describe("PageCard editor integration", () => {
         ...original.slice(0, 2),
         ...original.slice(3),
       ]);
+    });
+  });
+  describe("live test 2026-11-27 (original.md)", () => {
+    const original = readFileSync(
+      path.join(
+        process.cwd(),
+        "test",
+        "fixtures",
+        "markdown",
+        "live-2026-11-27-original.md",
+      ),
+      "utf8",
+    );
+    const stamp = (markdown: string) =>
+      markdown.replace(/ at="\d{4}-\d\d-\d\dT[^"]+"/g, ' at="T"');
+    const lastSave = (rendered: RenderedPageCard) =>
+      stamp(String(rendered.onSave.mock.calls.at(-1)?.[1] ?? ""));
+    const settle = async () => {
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+        await Promise.resolve();
+      });
+    };
+    // First occurrence in document order (findTextRange keeps the last).
+    const rangeOf = (editor: Editor, text: string, length = text.length) => {
+      let from = -1;
+      editor.state.doc.descendants((node, pos) => {
+        if (from !== -1) return false;
+        const offset = node.isText ? (node.text ?? "").indexOf(text) : -1;
+        if (offset >= 0) from = pos + offset;
+      });
+      if (from === -1) throw new Error(`Could not find "${text}"`);
+      return { from, to: from + length };
+    };
+    const open = async (id: string) =>
+      renderPageCard({
+        page: { id, title: id, content: original },
+        interactionMode: "editing",
+        selected: true,
+      });
+
+    it("records substitution, deletion and insertion after switching from Editing to Suggesting", async () => {
+      const rendered = await open("live-suggest");
+      await rendered.rerender({ interactionMode: "suggesting" });
+      const editor = rendered.getEditor();
+      vi.useFakeTimers();
+
+      await act(async () => {
+        editor.commands.focus();
+        editor.commands.setTextSelection(rangeOf(editor, "build sessions", 5));
+        const { from, to } = editor.state.selection;
+        editor.view.someProp("handleTextInput", (handler) =>
+          handler(editor.view, from, to, "awefawef"),
+        );
+      });
+      await act(async () => {
+        editor.commands.setTextSelection(rangeOf(editor, "flow-review", 4));
+      });
+      await pressEditorKey(editor, "Backspace");
+      await act(async () => {
+        const at = rangeOf(editor, "remaining chapter.", 17).to;
+        editor.commands.setTextSelection(at);
+      });
+      await typeTextAsBrowserInput(editor, "XYZ");
+      await settle();
+
+      const expected = original.replace(
+        "How we outline, refine, and flow-review a chapter of *Opening Private Markets*. Derived from the Ch 5 (liquidity) and Ch 6 (valuation) build sessions, 2026-06-07. Repeat this for every remaining chapter.",
+        'How we outline, refine, and {--flow--}{id="s2" by="user" at="T"}-review a chapter of *Opening Private Markets*. Derived from the Ch 5 (liquidity) and Ch 6 (valuation) {~~build~>awefawef~~}{id="s1" by="user" at="T"} sessions, 2026-06-07. Repeat this for every remaining chapter{++XYZ++}{id="s3" by="user" at="T"}.',
+      );
+      expect(lastSave(rendered)).toBe(expected);
+    });
+
+    it("saves a comment on one list item and leaves the other items untouched", async () => {
+      const rendered = await open("live-comment");
+      await rendered.rerender({ interactionMode: "suggesting" });
+      const editor = rendered.getEditor();
+
+      await selectText(editor, "enhancement");
+      await addCommentWithShortcut();
+      vi.useFakeTimers();
+
+      const commentEditor = queryByTestId<HTMLTextAreaElement>(
+        rendered.container,
+        "comment-banner-c1-editor",
+      );
+      expect(commentEditor).not.toBeNull();
+      await act(async () => {
+        if (!commentEditor) return;
+        Object.getOwnPropertyDescriptor(
+          HTMLTextAreaElement.prototype,
+          "value",
+        )?.set?.call(commentEditor, "This is a comment.");
+        commentEditor.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      });
+      await act(async () => {
+        queryByTestId<HTMLButtonElement>(
+          rendered.container,
+          "comment-banner-c1-action-save",
+        )?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      await settle();
+
+      const saved = lastSave(rendered).split("\n");
+      const lines = original.split("\n");
+      const itemLine = lines.findIndex((line) =>
+        line.startsWith("- **Two pitches**"),
+      );
+      expect(saved).toHaveLength(lines.length);
+      expect(saved[itemLine]).toContain(
+        '{>>This is a comment.<<}{id="c1" by="user" at="T"}',
+      );
+      expect(saved[itemLine]).toMatch(/\{==(\*\*)?enhancement(\*\*)?==\}/);
+      expect([
+        ...saved.slice(0, itemLine),
+        ...saved.slice(itemLine + 1),
+      ]).toEqual([...lines.slice(0, itemLine), ...lines.slice(itemLine + 1)]);
+    });
+
+    it("keeps every original line when a bullet is added in Suggesting mode", async () => {
+      const rendered = await open("live-bullet");
+      await rendered.rerender({ interactionMode: "suggesting" });
+      const editor = rendered.getEditor();
+      vi.useFakeTimers();
+
+      await act(async () => {
+        editor.commands.focus();
+        editor.commands.setTextSelection(
+          rangeOf(editor, "useful idiot.", 13).to,
+        );
+      });
+      await pressEditorKey(editor, "Enter");
+      await typeTextAsBrowserInput(editor, "New");
+      await settle();
+
+      const saved = lastSave(rendered);
+      expect(saved).toMatch(
+        /\{\+\+[^+]*New\+\+\}\{id="s\d+" by="user" at="T"\}/,
+      );
+      // Every original line is still there, in order; only lines were added.
+      const savedLines = saved.split("\n");
+      let cursor = 0;
+      for (const line of original.split("\n")) {
+        const found = savedLines.indexOf(line, cursor);
+        expect(found, `missing line: ${line}`).toBeGreaterThanOrEqual(0);
+        cursor = found + 1;
+      }
     });
   });
 });

@@ -171,6 +171,15 @@ describe("normalizeBlockSpacing", () => {
     expect(markdown).not.toMatch(/^[ \t]+$/m);
   });
 
+  it("keeps a nested list tight and nested under bullets and numbers", () => {
+    const bullets = "- a\n- b\n  - c\n- d\n";
+    const numbers = "1. one\n2. two\n   - sub\n3. three\n";
+
+    expect(toMarkdown(toHtml(bullets))).toBe(bullets);
+    // Under "2. " the content column is 3: two spaces would un-nest "sub".
+    expect(toMarkdown(toHtml(numbers))).toBe(numbers);
+  });
+
   it("preserves paragraph separation", () => {
     const spaced = "First paragraph.\n\nSecond paragraph.\n";
 
