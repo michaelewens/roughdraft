@@ -10,20 +10,20 @@ import {
 import type TurndownService from "turndown";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
+  createEditorExtensions,
   type CriticChangeAttrs,
   type CriticChangeKind,
-  createEditorExtensions,
 } from "../editor-extensions";
 import {
-  appendYamlEndmatter,
   createMarkedRenderer,
   createTurndownService,
-  decodeRawMarkdownPlaceholders,
-  type MarkdownOptions,
   normalizeBlockSpacing,
+  appendYamlEndmatter,
+  decodeRawMarkdownPlaceholders,
   prependYamlFrontmatter,
   protectRichTextRoundTripMarkdown,
   splitYamlDocumentMetadata,
+  type MarkdownOptions,
 } from "../markdown";
 import {
   buildSourceSnapshot,
