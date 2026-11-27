@@ -2,10 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  rawMarkdownBlockAttribute,
   splitYamlFrontmatter,
   toHtml,
   toMarkdown,
-  rawMarkdownBlockAttribute,
 } from "./markdown";
 
 function readMarkdownFixture(name: string): string {
@@ -101,6 +101,7 @@ describe("toHtml", () => {
     expect(toMarkdown(toHtml(readMarkdownFixture("headerless-table.md")))).toBe(
       [
         "# Headerless Table",
+        "",
         "|     |     |",
         "| --- | --- |",
         "| First | Ready |",
@@ -112,21 +113,47 @@ describe("toHtml", () => {
 });
 
 describe("normalizeBlockSpacing", () => {
-  it("does not add blank lines between headings and adjacent blocks on round-trip", () => {
-    const compact = [
-      "# OpenAI Chat API Compatibility Plan",
+  it("keeps a blank line around headings instead of deleting it", () => {
+    const spaced = [
+      "# Plan",
+      "",
       "## Goal",
-      "Build a Python/Flask service that exposes endpoints.",
+      "",
+      "Build a service.",
+      "",
       "## Source References",
-      "- Codex app-server documentation",
-      "- OpenAI Chat Completions overview",
-      "## Key Capabilities",
-      "1. First capability",
-      "2. Second capability",
+      "",
+      "- First reference",
+      "- Second reference",
       "",
     ].join("\n");
 
-    expect(toMarkdown(toHtml(compact))).toBe(compact);
+    expect(toMarkdown(toHtml(spaced))).toBe(spaced);
+  });
+
+  it("leaves blank lines and # comments inside fenced code alone", () => {
+    const fenced = [
+      "Intro.",
+      "",
+      "```bash",
+      "# install",
+      "",
+      "",
+      "npm install",
+      "```",
+      "",
+    ].join("\n");
+
+    expect(toMarkdown(toHtml(fenced))).toBe(fenced);
+  });
+
+  it("keeps a multi-paragraph list item as two paragraphs", () => {
+    const html =
+      "<ol><li><p>First paragraph.</p><p>Second paragraph.</p></li><li><p>Next.</p></li></ol>";
+    const markdown = toMarkdown(html);
+
+    expect(markdown).toMatch(/First paragraph\.\n\n {2,3}Second paragraph\./);
+    expect(markdown).not.toMatch(/^[ \t]+$/m);
   });
 
   it("preserves paragraph separation", () => {

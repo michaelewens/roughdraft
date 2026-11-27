@@ -49,6 +49,25 @@ export function decodeRawMarkdownBlock(encoded: string): string {
   }
 }
 
+const rawMarkdownBlockPlaceholderPattern = new RegExp(
+  `<div ${rawMarkdownBlockAttribute}="([^"]*)"></div>(\\r?\\n)?`,
+  "g",
+);
+
+/**
+ * Undo protectRichTextRoundTripMarkdown: replace each raw-block placeholder
+ * with the markdown it stands for.
+ */
+export function decodeRawMarkdownPlaceholders(markdown: string): string {
+  return markdown.replace(
+    rawMarkdownBlockPlaceholderPattern,
+    (_match, encoded: string, newline: string | undefined) => {
+      const original = decodeRawMarkdownBlock(encoded);
+      return newline ? original : original.replace(/\r?\n$/, "");
+    },
+  );
+}
+
 function createRawMarkdownBlock(markdown: string): string {
   return `<div ${rawMarkdownBlockAttribute}="${escapeHtml(
     encodeRawMarkdownBlock(markdown),
@@ -401,10 +420,12 @@ export function createTurndownService(): TurndownService {
   service.addRule("compactListItem", {
     filter: "li",
     replacement(content, node, options) {
+      // Indent only lines that have content: indenting the blank separator
+      // lines turned them into whitespace-only lines on every save.
       const trimmed = content
         .replace(/^\n+/, "")
         .replace(/\n+$/, "\n")
-        .replace(/\n/gm, "\n  ");
+        .replace(/\n(?=[^\n])/g, "\n  ");
 
       let prefix = `${options.bulletListMarker} `;
       const parent = node.parentNode;
@@ -530,20 +551,51 @@ export function createTurndownService(): TurndownService {
 
 const turndown = createTurndownService();
 
+const fenceOpenPattern = /^ {0,3}(`{3,}|~{3,})/;
+
 /**
- * Collapse runs of 3+ newlines to 2 and remove the blank line that
- * Turndown inserts before/after ATX headings.  This keeps block
- * separation where it matters (between consecutive paragraphs) while
- * producing a more compact output that round-trips with fewer
- * gratuitous whitespace changes.
+ * Collapse runs of blank lines outside fenced code blocks to a single blank
+ * line. Blank lines inside a fence are content and are left alone. Headings
+ * keep the blank lines Turndown puts around them: a ProseMirror document does
+ * not remember the source spacing, so stripping them deleted blank lines the
+ * author wrote (issue #98) and also hit `# comment` lines inside code.
  */
 export function normalizeBlockSpacing(md: string): string {
-  let normalized = md.replace(/\n{3,}/g, "\n\n");
-  // Remove blank line immediately before a heading.
-  normalized = normalized.replace(/\n\n(#{1,6} )/g, "\n$1");
-  // Remove blank line immediately after a heading line.
-  normalized = normalized.replace(/(^#{1,6} [^\n]+)\n\n/gm, "$1\n");
-  return normalized;
+  const lines = md.split("\n");
+  const output: string[] = [];
+  let fence: { char: string; length: number } | null = null;
+  let previousBlank = false;
+
+  for (const line of lines) {
+    if (fence) {
+      output.push(line);
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (
+        close?.[1] &&
+        close[1][0] === fence.char &&
+        close[1].length >= fence.length
+      ) {
+        fence = null;
+      }
+      previousBlank = false;
+      continue;
+    }
+
+    const open = line.match(fenceOpenPattern);
+    if (open?.[1]) {
+      fence = { char: open[1][0] ?? "`", length: open[1].length };
+      output.push(line);
+      previousBlank = false;
+      continue;
+    }
+
+    const blank = line.trim().length === 0;
+    if (blank && previousBlank) continue;
+    output.push(blank ? "" : line);
+    previousBlank = blank;
+  }
+
+  return output.join("\n");
 }
 
 export function toMarkdown(html: string): string {
