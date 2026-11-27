@@ -395,6 +395,41 @@ export function createMarkedRenderer(options?: MarkdownOptions) {
   return renderer;
 }
 
+const listMarkerLine = /^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/;
+
+/**
+ * Remove a blank line that directly precedes a list marker in a list item's
+ * content (the paragraph-then-nested-list gap), leaving fenced code alone.
+ */
+function dropBlankLineBeforeNestedList(content: string): string {
+  const lines = content.split("\n");
+  const output: string[] = [];
+  let fence: { char: string; length: number } | null = null;
+  lines.forEach((line, index) => {
+    const run = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+    if (fence) {
+      if (
+        run?.[0] === fence.char &&
+        run.length >= fence.length &&
+        line.trim() === run
+      ) {
+        fence = null;
+      }
+    } else if (run) {
+      fence = { char: run[0] ?? "`", length: run.length };
+    } else if (
+      line === "" &&
+      index > 0 &&
+      (lines[index - 1] ?? "") !== "" &&
+      listMarkerLine.test(lines[index + 1] ?? "")
+    ) {
+      return;
+    }
+    output.push(line);
+  });
+  return output.join("\n");
+}
+
 export function createTurndownService(): TurndownService {
   const service = new TurndownService({
     headingStyle: "atx",
@@ -436,11 +471,9 @@ export function createTurndownService(): TurndownService {
       // with a blank line; before a nested list that blank line is not in
       // the source and would make the list loose, so it is dropped.
       const indent = " ".repeat(prefix.length);
-      const trimmed = content
-        .replace(/^\n+/, "")
-        .replace(/\n+$/, "\n")
-        .replace(/\n\n(?=(?:[-*+]|\d{1,9}[.)])[ \t])/g, "\n")
-        .replace(/\n(?=[^\n])/g, `\n${indent}`);
+      const trimmed = dropBlankLineBeforeNestedList(
+        content.replace(/^\n+/, "").replace(/\n+$/, "\n"),
+      ).replace(/\n(?=[^\n])/g, `\n${indent}`);
 
       return (
         prefix +

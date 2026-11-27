@@ -1566,9 +1566,33 @@ export interface CriticSourceSnapshot {
  * its `*italic*` into `_italic_`. Code spans and fences are ignored.
  */
 function detectEmphasisDelimiter(body: string): "*" | "_" {
-  const prose = body
-    .replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ \t]*$/gm, "")
-    .replace(/`+[^`\n]*`+/g, "");
+  // Drop fenced code (a closing fence may be longer than the opening one),
+  // code spans (matching backtick runs), link destinations and autolinks.
+  const lines: string[] = [];
+  let fence: { char: string; length: number } | null = null;
+  for (const line of body.split("\n")) {
+    const run = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+    if (fence) {
+      if (
+        run?.[0] === fence.char &&
+        run.length >= fence.length &&
+        line.trim() === run
+      ) {
+        fence = null;
+      }
+      continue;
+    }
+    if (run) {
+      fence = { char: run[0] ?? "`", length: run.length };
+      continue;
+    }
+    lines.push(line);
+  }
+  const prose = lines
+    .join("\n")
+    .replace(/(`+)[^`][\s\S]*?(?<!`)\1(?!`)/g, "")
+    .replace(/\]\([^)\n]*\)/g, "]")
+    .replace(/<[a-z][a-z0-9+.-]*:[^>\s]*>/gi, "");
   const stars = (
     prose.match(/(?<![*\\\w])\*(?![*\s])[^*\n]*?[^*\s\\]\*(?![*\w])/g) ?? []
   ).length;
@@ -1752,6 +1776,22 @@ export function rebaseCriticSourceSnapshot(
   };
 }
 
+/**
+ * Write emphasis with the document's own marker. Emphasis whose text holds
+ * the marker character uses the other one, which Turndown does not escape.
+ */
+function addEmphasisRule(service: TurndownService, delimiter: "*" | "_") {
+  const other = delimiter === "*" ? "_" : "*";
+  service.addRule("documentEmphasis", {
+    filter: ["em", "i"],
+    replacement(content) {
+      if (!content.trim()) return "";
+      const marker = content.includes(delimiter) ? other : delimiter;
+      return `${marker}${content}${marker}`;
+    },
+  });
+}
+
 const listItemMarker = /^( {0,3})([-*+]|\d{1,9}([.)]))[ \t]/;
 
 /**
@@ -1775,7 +1815,13 @@ function serializeListWithSourceItems(
   const currentItems = node.content ?? [];
   if (!rawItems || rawItems.length !== originalItems.length) return null;
   const marker = rawItems[0]?.match(listItemMarker);
-  if (!marker) return null;
+  // An indented list keeps its indentation on copied items but not on
+  // serialized ones, which can change nesting; serialize it whole. The same
+  // goes for a list whose own attributes (start number) changed.
+  if (!marker || marker[1]) return null;
+  if (JSON.stringify(original.node.attrs) !== JSON.stringify(node.attrs)) {
+    return null;
+  }
 
   const bodies = rawItems.map((raw) => raw.replace(/\n\s*$/, ""));
   const trailings = rawItems.map((raw, index) =>
@@ -1786,7 +1832,8 @@ function serializeListWithSourceItems(
     currentItems.map(currentKey),
   );
   const ordered = type === "orderedList";
-  const start = Number(node.attrs?.start ?? 1) || 1;
+  const startValue = Number(node.attrs?.start ?? 1);
+  const start = Number.isFinite(startValue) ? startValue : 1;
 
   const serializeItem = (item: JSONContent, index: number) => {
     let markdown = serializeNode({
@@ -1794,13 +1841,15 @@ function serializeListWithSourceItems(
       attrs: ordered ? { ...node.attrs, start: start + index } : node.attrs,
       content: [item],
     });
+    // An empty item serializes to nothing; it still needs its marker.
+    if (!markdown.trim()) markdown = ordered ? `${start + index}.` : "-";
     // Keep the source's marker: a different bullet character or number
     // delimiter would start a new list.
     if (!ordered && marker[2] !== "-") {
-      markdown = markdown.replace(/^- /, `${marker[2]} `);
+      markdown = markdown.replace(/^-(?=[ \t]|$)/, marker[2] ?? "-");
     }
     if (ordered && marker[3] === ")") {
-      markdown = markdown.replace(/^(\d+)\. /, "$1) ");
+      markdown = markdown.replace(/^(\d+)\.(?=[ \t]|$)/, "$1)");
     }
     return markdown;
   };
@@ -1822,7 +1871,9 @@ function serializeListWithSourceItems(
           ? trailings[previous]
           : next > 0
             ? trailings[next - 1]
-            : trailings[0];
+            : rawItems.length > 1
+              ? trailings[0]
+              : "\n";
       if (!separator?.includes("\n")) separator = "\n";
       output += separator;
     }
@@ -1933,7 +1984,7 @@ export function editorStateToCriticMarkdown(
   const source = options?.source ?? null;
   let body: string;
   if (source) {
-    service.options.emDelimiter = source.emDelimiter;
+    addEmphasisRule(service, source.emDelimiter);
     const serializeNode = (node: JSONContent) =>
       normalizeBlockSpacing(
         service
@@ -1941,7 +1992,7 @@ export function editorStateToCriticMarkdown(
           .trim(),
       );
     const originalService = createTurndownService();
-    originalService.options.emDelimiter = source.emDelimiter;
+    addEmphasisRule(originalService, source.emDelimiter);
     addCriticCommentRule(originalService, source.comments, useEndmatter);
     addCriticChangeRule(originalService, source.comments, useEndmatter);
     addCriticCodeBlockRule(originalService, source.comments, useEndmatter);
